@@ -49,25 +49,29 @@ None
 
 ## Managing PR Comments
 
-`--github-write-comment` appends a new PR comment on every run (`--github-comment-mode=append`). To avoid comment
-spam across rebuilds, `--github-comment-mode` supports two additional modes (both imply `--github-write-comment`):
+`--github-write-comment` appends a new PR comment on every run. `--github-comment-mode=<append|update|hide>` implies
+`--github-write-comment` and controls how prior final report comments are handled:
 
-1. `update`: edits the oldest visible comment previously written by the same GitHub user with the same key.
-1. `hide`: posts a new comment and hides (minimizes as outdated via GraphQL) prior visible comments written by the
-   same GitHub user with the same key.
+1. `append` (default): appends a new PR comment on every run.
+1. `update`: edits the oldest visible report comment previously written by the same GitHub user with the same key,
+   and minimizes any extra visible duplicates as outdated.
+1. `hide`: posts a new report comment and hides (minimizes as outdated via GraphQL) prior visible report comments
+   written by the same GitHub user with the same key.
 
 Use `--github-comment-key=<key>` (default: `default`; allowed characters: `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`) to
 assign a separate key per job when one build posts multiple reports, e.g., one per OS.
 
-In `update` and `hide` modes:
+In `update` and `hide` modes (applied to final report comments only; other comments such as re-exec notices are
+always appended):
 
 1. The report carries a hidden `<!-- yetus-report:<key> -->` marker and a `Tested commit` row.
 1. The token's user comes from `GET /user`. Under GitHub Actions, where that call is denied, `github-actions[bot]`
-   is assumed.
+   is assumed (with a warning logged).
 1. Already-hidden (minimized) comments are ignored.
 1. If the PR head moved past the tested commit, the comment is skipped so a slow build cannot replace or hide the
    report of a newer one. Statuses are still written.
-1. If looking up, updating, or hiding prior comments fails, a new comment is still posted.
+1. If looking up or updating a prior comment fails, a new comment is still posted; failures to hide prior comments
+   only log a warning.
 
 ## HTML Details LInk
 

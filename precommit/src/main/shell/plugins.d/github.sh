@@ -94,13 +94,10 @@ function github_parse_args
       ;;
       --github-comment-mode=*)
         delete_parameter "${i}"
+        GITHUB_WRITE_COMMENT=true
         case "${i#*=}" in
-          append)
-            GITHUB_COMMENT_MODE=append
-          ;;
-          update|hide)
+          append|update|hide)
             GITHUB_COMMENT_MODE=${i#*=}
-            GITHUB_WRITE_COMMENT=true
           ;;
           *)
             yetus_error "WARNING: Unknown --github-comment-mode '${i#*=}'. Using 'append'."
@@ -114,7 +111,7 @@ function github_parse_args
         if [[ "${i#*=}" =~ ^[A-Za-z0-9._-]+$ ]]; then
           GITHUB_COMMENT_KEY=${i#*=}
         else
-          yetus_error "WARNING: --github-comment-key must match [A-Za-z0-9._-]+. Writing a new comment instead."
+          yetus_error "WARNING: --github-comment-key must match [A-Za-z0-9._-]+. Ignoring key and falling back to 'append' mode."
           GITHUB_COMMENT_KEY=""
         fi
       ;;
@@ -942,7 +939,7 @@ function github_report_superseded
   declare tested
   declare current
 
-  if [[ "${OFFLINE}" == true || "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
+  if [[ "${OFFLINE}" == true || "${#GITHUB_AUTH[@]}" -lt 1 || -z "${GITHUB_REPO}" ]]; then
     return 1
   fi
 
@@ -984,6 +981,7 @@ function github_comment_login
 
   # the GitHub Actions token cannot read /user
   if [[ -z "${login}" && "${ROBOTTYPE}" == 'githubactions' ]]; then
+    yetus_error "WARNING: Cannot query /user; assuming comment author 'github-actions[bot]'."
     login='github-actions[bot]'
   fi
 
@@ -993,18 +991,16 @@ function github_comment_login
   echo "${login}"
 }
 
-## @description  Print ids or node_ids of visible PR comments written by
+## @description  Print "<id> <node_id>" of visible PR comments written by
 ## @description  the token's user that contain the marker.
 ## @audience     private
 ## @stability    evolving
 ## @replaceable  no
 ## @param        marker
-## @param        field ("id" prints the oldest match; "node_id" prints all)
 ## @return       0 if at least one comment was found
 function github_find_comments
 {
   declare marker=$1
-  declare field=$2
   declare pagefile="${PATCH_DIR}/github-comments.json"
   declare login
   declare matches
@@ -1024,6 +1020,7 @@ function github_find_comments
          --location \
          "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/${GITHUB_ISSUE}/comments?per_page=100&page=${page}" \
          2>/dev/null; then
+      yetus_error "WARNING: Cannot list GitHub PR comments (page ${page})."
       [[ "${found}" == true ]] && return 0
       return 1
     fi
@@ -1031,22 +1028,15 @@ function github_find_comments
     # GitHub prints one field per line and keeps each body on a single
     # line, so text in a body cannot fake these anchored lines.
     # shellcheck disable=SC2016
-    matches=$(MARKER="${marker}" LOGIN="${login}" FIELD="${field}" "${AWK}" -F\" '
+    matches=$(MARKER="${marker}" LOGIN="${login}" "${AWK}" -F\" '
       /^    "id": /        { id = $3; gsub(/[^0-9]/, "", id) }
       /^    "node_id": "/  { nid = $4 }
       /^      "login": "/  { who = $4 }
       /^    "body": "/     { hit = index($0, ENVIRON["MARKER"]) > 0 }
       /^    "minimized": / { hidden = ($0 !~ /: null,?$/) }
       /^  }/ {
-        if (hit && !hidden && who == ENVIRON["LOGIN"]) {
-          if (ENVIRON["FIELD"] == "node_id") {
-            if (nid != "") {
-              print nid
-            }
-          } else if (id != "") {
-            print id
-            exit
-          }
+        if (hit && !hidden && who == ENVIRON["LOGIN"] && id != "") {
+          print id, nid
         }
         id = ""; nid = ""; who = ""; hit = 0; hidden = 0
       }' "${pagefile}")
@@ -1054,9 +1044,6 @@ function github_find_comments
     if [[ -n "${matches}" ]]; then
       printf '%s\n' "${matches}"
       found=true
-      if [[ "${field}" != "node_id" ]]; then
-        return 0
-      fi
     fi
 
     # a short page is the last one
@@ -1086,6 +1073,7 @@ function github_minimize_comment
     return 1
   fi
 
+  rm -f "${respfile}"
   graphql_url="${graphql_url%/v3}/graphql"
   query="{\"query\":\"mutation { minimizeComment(input: {subjectId: \\\"${nodeid}\\\", classifier: OUTDATED}) { minimizedComment { isMinimized } } }\"}"
 
@@ -1104,34 +1092,19 @@ function github_minimize_comment
   "${GREP}" -q '"isMinimized":[[:space:]]*true' "${respfile}"
 }
 
-## @description Write the contents of a file to github
-## @description Honors --github-comment-mode (append, update, or hide).
-## @param     filename
-## @stability stable
-## @audience  public
-function github_write_comment
+## @description  Encode a comment file as a GitHub JSON payload, optionally
+## @description  appending a hidden HTML marker
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        commentfile
+## @param        restfile
+## @param        marker (optional)
+function github_format_comment_json
 {
-  declare -r commentfile=${1}
-  declare retval=0
-  declare restfile="${PATCH_DIR}/ghcomment.$$"
-  declare marker=""
-  declare commentid
-  declare nodeid
-  declare -a old_nodeids=()
-
-  if [[ "${OFFLINE}" == true ]]; then
-    yetus_error "WARNING: Running offline, GitHub comment skipped."
-    return 0
-  fi
-
-  if [[ -z "${GITHUB_REPO}" ]]; then
-    yetus_error "ERROR: --github-repo is not defined."
-    return 0
-  fi
-
-  if github_comment_mode_active; then
-    marker="yetus-report:${GITHUB_COMMENT_KEY} --"
-  fi
+  declare -r commentfile=$1
+  declare -r restfile=$2
+  declare -r marker=$3
 
   {
     printf "{\"body\":\""
@@ -1144,14 +1117,100 @@ function github_write_comment
     fi
     echo "\"}"
   } > "${restfile}"
+}
+
+## @description Write the contents of a file to github
+## @param     filename
+## @stability stable
+## @audience  public
+function github_write_comment
+{
+  declare -r commentfile=${1}
+  declare retval=0
+  declare restfile="${PATCH_DIR}/ghcomment.$$"
+
+  if [[ "${OFFLINE}" == true ]]; then
+    yetus_error "WARNING: Running offline, GitHub comment skipped."
+    return 0
+  fi
+
+  if [[ -z "${GITHUB_REPO}" ]]; then
+    yetus_error "ERROR: --github-repo is not defined."
+    return 0
+  fi
+
+  github_format_comment_json "${commentfile}" "${restfile}" ""
 
   if [[ "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
     yetus_error "ERROR: No GitHub credentials defined."
     return 0
   fi
 
-  if [[ -n "${marker}" && "${GITHUB_COMMENT_MODE}" == "update" ]] \
-    && commentid=$(github_find_comments "${marker}" id); then
+  "${CURL}" --silent --fail -X POST \
+       -H "Accept: application/vnd.github.v3.full+json" \
+       -H "Content-Type: application/json" \
+       "${GITHUB_AUTH[@]}" \
+       -d @"${restfile}" \
+       --output "${PATCH_DIR}/github-comment-write-response.json" \
+       --location \
+         "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/${GITHUB_ISSUE}/comments" \
+        >/dev/null
+
+  retval=$?
+  rm "${restfile}"
+  return ${retval}
+}
+
+## @description  Write a final report comment to GitHub honoring
+## @description  --github-comment-mode (append, update, or hide)
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        filename
+function github_write_report_comment
+{
+  declare -r commentfile=${1}
+  declare retval=0
+  declare restfile="${PATCH_DIR}/ghcomment.$$"
+  declare marker
+  declare commentid
+  declare nodeid
+  declare -i i
+  declare -a match_ids=()
+  declare -a match_nodeids=()
+
+  if ! github_comment_mode_active; then
+    github_write_comment "${commentfile}"
+    return $?
+  fi
+
+  if [[ "${OFFLINE}" == true ]]; then
+    yetus_error "WARNING: Running offline, GitHub comment skipped."
+    return 0
+  fi
+
+  if [[ -z "${GITHUB_REPO}" ]]; then
+    yetus_error "ERROR: --github-repo is not defined."
+    return 0
+  fi
+
+  marker="yetus-report:${GITHUB_COMMENT_KEY} --"
+  github_format_comment_json "${commentfile}" "${restfile}" "${marker}"
+
+  if [[ "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
+    yetus_error "ERROR: No GitHub credentials defined."
+    return 0
+  fi
+
+  while IFS=' ' read -r commentid nodeid; do
+    if [[ -n "${commentid}" ]]; then
+      match_ids+=("${commentid}")
+      match_nodeids+=("${nodeid}")
+    fi
+  done < <(github_find_comments "${marker}")
+
+  if [[ "${GITHUB_COMMENT_MODE}" == "update" && ${#match_ids[@]} -gt 0 ]]; then
+    commentid="${match_ids[0]}"
     if "${CURL}" --silent --fail -X PATCH \
          -H "Accept: application/vnd.github.v3.full+json" \
          -H "Content-Type: application/json" \
@@ -1161,16 +1220,19 @@ function github_write_comment
          --location \
          "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/comments/${commentid}" \
          >/dev/null; then
+      # minimize any duplicate visible comments left by a prior failed write
+      i=1
+      while [[ ${i} -lt ${#match_nodeids[@]} ]]; do
+        if [[ -n "${match_nodeids[i]}" ]] \
+          && ! github_minimize_comment "${match_nodeids[i]}"; then
+          yetus_error "WARNING: Cannot hide duplicate GitHub comment ${match_nodeids[i]}."
+        fi
+        ((i=i+1))
+      done
       rm "${restfile}"
       return 0
     fi
     yetus_error "WARNING: Cannot update GitHub comment ${commentid}. Writing a new one."
-  elif [[ -n "${marker}" && "${GITHUB_COMMENT_MODE}" == "hide" ]]; then
-    while IFS= read -r nodeid; do
-      if [[ -n "${nodeid}" ]]; then
-        old_nodeids+=("${nodeid}")
-      fi
-    done < <(github_find_comments "${marker}" node_id)
   fi
 
   "${CURL}" --silent --fail -X POST \
@@ -1186,9 +1248,9 @@ function github_write_comment
   retval=$?
   rm "${restfile}"
 
-  if [[ ${retval} -eq 0 && ${#old_nodeids[@]} -gt 0 ]]; then
-    for nodeid in "${old_nodeids[@]}"; do
-      if ! github_minimize_comment "${nodeid}"; then
+  if [[ ${retval} -eq 0 && "${GITHUB_COMMENT_MODE}" == "hide" && ${#match_nodeids[@]} -gt 0 ]]; then
+    for nodeid in "${match_nodeids[@]}"; do
+      if [[ -n "${nodeid}" ]] && ! github_minimize_comment "${nodeid}"; then
         yetus_error "WARNING: Cannot hide prior GitHub comment ${nodeid}."
       fi
     done
@@ -1350,7 +1412,7 @@ function github_finalreport_as_comment
 
   printf '\n\nThis message was automatically generated.\n\n' >> "${commentfile}"
 
-  github_write_comment "${commentfile}"
+  github_write_report_comment "${commentfile}"
 }
 
 ## @description  Write a github status
