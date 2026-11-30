@@ -39,7 +39,8 @@ GITHUB_USE_EMOJI_VOTE=false
 GITHUB_STATUS_RECOVERY_COUNTER=1
 GITHUB_STATUS_RECOVER_TOOL=false
 GITHUB_WRITE_COMMENT=false
-GITHUB_UPDATE_COMMENT=""
+GITHUB_COMMENT_MODE="append"
+GITHUB_COMMENT_KEY="default"
 GITHUB_ANNOTATION_LIMIT=50
 GITHUB_STATUS_USE_HTMLREPORT=${GITHUB_STATUS_USE_HTMLREPORT:-true}
 declare -a GITHUB_AUTH
@@ -55,7 +56,8 @@ function github_usage
   yetus_add_option "--github-repo=<repo>" "github repo to use (default:'${GITHUB_REPO}')"
   yetus_add_option "--github-token=<token>" "The token to use to read/write to github"
   yetus_add_option "--github-write-comment" "Write final report as github comment (default: '${GITHUB_WRITE_COMMENT}')"
-  yetus_add_option "--github-update-comment[=<key>]" "Write final report as github comment, updating the one previously written with the same key"
+  yetus_add_option "--github-comment-mode=<append|update|hide>" "How to handle prior PR comments: append, update in place, or hide prior ones (default: '${GITHUB_COMMENT_MODE}')"
+  yetus_add_option "--github-comment-key=<key>" "Key used to match prior PR comments in update or hide mode (default: '${GITHUB_COMMENT_KEY}')"
   yetus_add_option "--github-use-emoji-vote" "Whether to use emoji to represent the vote result on github [default: ${GITHUB_USE_EMOJI_VOTE}]"
   yetus_add_option "--github-status-use-htmlreport=<bool>" "Use htmlout for Github Status 'Details' link [default: ${GITHUB_STATUS_USE_HTMLREPORT}]"
 }
@@ -90,17 +92,30 @@ function github_parse_args
         delete_parameter "${i}"
         GITHUB_WRITE_COMMENT=true
       ;;
-      --github-update-comment|--github-update-comment=*)
+      --github-comment-mode=*)
         delete_parameter "${i}"
-        GITHUB_WRITE_COMMENT=true
-        GITHUB_UPDATE_COMMENT=default
-        if [[ "${i}" == *=* ]]; then
-          GITHUB_UPDATE_COMMENT=${i#*=}
-        fi
+        case "${i#*=}" in
+          append)
+            GITHUB_COMMENT_MODE=append
+          ;;
+          update|hide)
+            GITHUB_COMMENT_MODE=${i#*=}
+            GITHUB_WRITE_COMMENT=true
+          ;;
+          *)
+            yetus_error "WARNING: Unknown --github-comment-mode '${i#*=}'. Using 'append'."
+            GITHUB_COMMENT_MODE=append
+          ;;
+        esac
+      ;;
+      --github-comment-key=*)
+        delete_parameter "${i}"
         # the key goes into the JSON body unescaped
-        if [[ ! "${GITHUB_UPDATE_COMMENT}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-          yetus_error "WARNING: --github-update-comment key must match [A-Za-z0-9._-]+. Writing a new comment instead."
-          GITHUB_UPDATE_COMMENT=""
+        if [[ "${i#*=}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          GITHUB_COMMENT_KEY=${i#*=}
+        else
+          yetus_error "WARNING: --github-comment-key must match [A-Za-z0-9._-]+. Writing a new comment instead."
+          GITHUB_COMMENT_KEY=""
         fi
       ;;
       --github-use-emoji-vote)
@@ -889,6 +904,16 @@ EOF
   rm "${tempfile}"
 }
 
+## @description  Return 0 when comment update or hide mode is active with a valid key
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+function github_comment_mode_active
+{
+  [[ "${GITHUB_COMMENT_MODE}" == "update" || "${GITHUB_COMMENT_MODE}" == "hide" ]] \
+    && [[ "${GITHUB_COMMENT_KEY}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
 ## @description  Print the PR head sha from a pull request JSON file
 ## @audience     private
 ## @stability    evolving
@@ -896,14 +921,17 @@ EOF
 ## @param        filename
 function github_pull_head_sha
 {
-  "${GREP}" \"sha\" "${1}" 2>/dev/null \
-    | head -1 \
-    | cut -f4 -d\"
+  # shellcheck disable=SC2016
+  "${AWK}" -F\" '
+    /^  "head": \{/            { in_head = 1 }
+    in_head && /^    "sha": "/ { print $4; exit }
+    /^  \}/                    { in_head = 0 }
+  ' "${1}" 2>/dev/null
 }
 
 ## @description  Check if the PR head moved past the tested commit, so that
-## @description  a slow build of an older commit does not replace the report
-## @description  of a newer one
+## @description  a slow build of an older commit does not replace or hide
+## @description  the report of a newer one
 ## @audience     private
 ## @stability    evolving
 ## @replaceable  no
@@ -913,6 +941,10 @@ function github_report_superseded
   declare latest="${PATCH_DIR}/github-pull-latest.json"
   declare tested
   declare current
+
+  if [[ "${OFFLINE}" == true || "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
+    return 1
+  fi
 
   tested=$(github_pull_head_sha "${PATCH_DIR}/github-pull.json")
   if [[ -z "${tested}" ]]; then
@@ -961,19 +993,22 @@ function github_comment_login
   echo "${login}"
 }
 
-## @description  Print the id of the oldest visible PR comment written by
-## @description  the token's user that contains the marker
+## @description  Print ids or node_ids of visible PR comments written by
+## @description  the token's user that contain the marker.
 ## @audience     private
 ## @stability    evolving
 ## @replaceable  no
 ## @param        marker
-## @return       1 if not found
-function github_find_comment
+## @param        field ("id" prints the oldest match; "node_id" prints all)
+## @return       0 if at least one comment was found
+function github_find_comments
 {
   declare marker=$1
+  declare field=$2
   declare pagefile="${PATCH_DIR}/github-comments.json"
   declare login
-  declare id
+  declare matches
+  declare found=false
   declare -i page=1
 
   if ! login=$(github_comment_login); then
@@ -989,42 +1024,88 @@ function github_find_comment
          --location \
          "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/${GITHUB_ISSUE}/comments?per_page=100&page=${page}" \
          2>/dev/null; then
+      [[ "${found}" == true ]] && return 0
       return 1
     fi
 
     # GitHub prints one field per line and keeps each body on a single
     # line, so text in a body cannot fake these anchored lines.
     # shellcheck disable=SC2016
-    id=$(MARKER="${marker}" LOGIN="${login}" "${AWK}" -F\" '
+    matches=$(MARKER="${marker}" LOGIN="${login}" FIELD="${field}" "${AWK}" -F\" '
       /^    "id": /        { id = $3; gsub(/[^0-9]/, "", id) }
+      /^    "node_id": "/  { nid = $4 }
       /^      "login": "/  { who = $4 }
       /^    "body": "/     { hit = index($0, ENVIRON["MARKER"]) > 0 }
       /^    "minimized": / { hidden = ($0 !~ /: null,?$/) }
       /^  }/ {
         if (hit && !hidden && who == ENVIRON["LOGIN"]) {
-          print id
-          exit
+          if (ENVIRON["FIELD"] == "node_id") {
+            if (nid != "") {
+              print nid
+            }
+          } else if (id != "") {
+            print id
+            exit
+          }
         }
-        id = ""; who = ""; hit = 0; hidden = 0
+        id = ""; nid = ""; who = ""; hit = 0; hidden = 0
       }' "${pagefile}")
 
-    if [[ -n "${id}" ]]; then
-      echo "${id}"
-      return 0
+    if [[ -n "${matches}" ]]; then
+      printf '%s\n' "${matches}"
+      found=true
+      if [[ "${field}" != "node_id" ]]; then
+        return 0
+      fi
     fi
 
     # a short page is the last one
     if [[ $("${GREP}" -c '^  }' "${pagefile}") -lt 100 ]]; then
-      return 1
+      break
     fi
     ((page=page+1))
   done
-  return 1
+
+  [[ "${found}" == true ]]
+}
+
+## @description  Hide a GitHub PR comment as outdated via GraphQL
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        node_id
+## @return       0 on success
+function github_minimize_comment
+{
+  declare nodeid=$1
+  declare graphql_url="${GITHUB_API_URL%/}"
+  declare respfile="${PATCH_DIR}/github-comment-minimize-response.json"
+  declare query
+
+  if [[ ! "${nodeid}" =~ ^[A-Za-z0-9_+=/:-]+$ ]]; then
+    return 1
+  fi
+
+  graphql_url="${graphql_url%/v3}/graphql"
+  query="{\"query\":\"mutation { minimizeComment(input: {subjectId: \\\"${nodeid}\\\", classifier: OUTDATED}) { minimizedComment { isMinimized } } }\"}"
+
+  if ! "${CURL}" --silent --fail -X POST \
+       -H "Accept: application/vnd.github+json" \
+       -H "Content-Type: application/json" \
+       "${GITHUB_AUTH[@]}" \
+       -d "${query}" \
+       --output "${respfile}" \
+       --location \
+       "${graphql_url}" \
+       >/dev/null 2>&1; then
+    return 1
+  fi
+
+  "${GREP}" -q '"isMinimized":[[:space:]]*true' "${respfile}"
 }
 
 ## @description Write the contents of a file to github
-## @description With --github-update-comment, update the comment
-## @description previously written with the same key instead.
+## @description Honors --github-comment-mode (append, update, or hide).
 ## @param     filename
 ## @stability stable
 ## @audience  public
@@ -1035,6 +1116,8 @@ function github_write_comment
   declare restfile="${PATCH_DIR}/ghcomment.$$"
   declare marker=""
   declare commentid
+  declare nodeid
+  declare -a old_nodeids=()
 
   if [[ "${OFFLINE}" == true ]]; then
     yetus_error "WARNING: Running offline, GitHub comment skipped."
@@ -1046,8 +1129,8 @@ function github_write_comment
     return 0
   fi
 
-  if [[ -n "${GITHUB_UPDATE_COMMENT}" ]]; then
-    marker="yetus-report:${GITHUB_UPDATE_COMMENT} --"
+  if github_comment_mode_active; then
+    marker="yetus-report:${GITHUB_COMMENT_KEY} --"
   fi
 
   {
@@ -1067,8 +1150,8 @@ function github_write_comment
     return 0
   fi
 
-  if [[ -n "${marker}" ]] \
-    && commentid=$(github_find_comment "${marker}"); then
+  if [[ -n "${marker}" && "${GITHUB_COMMENT_MODE}" == "update" ]] \
+    && commentid=$(github_find_comments "${marker}" id); then
     if "${CURL}" --silent --fail -X PATCH \
          -H "Accept: application/vnd.github.v3.full+json" \
          -H "Content-Type: application/json" \
@@ -1082,6 +1165,12 @@ function github_write_comment
       return 0
     fi
     yetus_error "WARNING: Cannot update GitHub comment ${commentid}. Writing a new one."
+  elif [[ -n "${marker}" && "${GITHUB_COMMENT_MODE}" == "hide" ]]; then
+    while IFS= read -r nodeid; do
+      if [[ -n "${nodeid}" ]]; then
+        old_nodeids+=("${nodeid}")
+      fi
+    done < <(github_find_comments "${marker}" node_id)
   fi
 
   "${CURL}" --silent --fail -X POST \
@@ -1096,6 +1185,15 @@ function github_write_comment
 
   retval=$?
   rm "${restfile}"
+
+  if [[ ${retval} -eq 0 && ${#old_nodeids[@]} -gt 0 ]]; then
+    for nodeid in "${old_nodeids[@]}"; do
+      if ! github_minimize_comment "${nodeid}"; then
+        yetus_error "WARNING: Cannot hide prior GitHub comment ${nodeid}."
+      fi
+    done
+  fi
+
   return ${retval}
 }
 
@@ -1130,7 +1228,7 @@ function github_finalreport_as_comment
 
   big_console_header "Adding comment to Github"
 
-  if [[ -n "${GITHUB_UPDATE_COMMENT}" ]] && github_report_superseded; then
+  if github_comment_mode_active && github_report_superseded; then
     yetus_error "WARNING: The PR has a newer commit than the one tested. Skipping GitHub comment."
     return 0
   fi
@@ -1243,8 +1341,7 @@ function github_finalreport_as_comment
     ((i=i+1))
   done
 
-  # an updated comment does not show which push it belongs to
-  if [[ -n "${GITHUB_UPDATE_COMMENT}" ]]; then
+  if github_comment_mode_active; then
     sha=$(github_pull_head_sha "${PATCH_DIR}/github-pull.json")
     if [[ -n "${sha}" ]]; then
       printf '| Tested commit | %s |\n' "${sha}" >> "${commentfile}"

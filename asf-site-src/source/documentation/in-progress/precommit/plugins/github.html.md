@@ -35,31 +35,39 @@ None
 
 ## Options
 
-| Option                                  | Notes                                              |
-| :-------------------------------------- | :------------------------------------------------- |
-| `--github-annotations-limit=<int>`      | Max number of GitHub Checks Annotations to attempt |
-| `--github-api-url=<url>`                | REST API URL (for GitHub Enterprise)               |
-| `--github-base-url=<url>`               | Non-REST API URL (for GitHub Enterprise)           |
-| `--github-repo=<repo>`                  | `username/repository` identifier                   |
-| `--github-status-use-htmlreport=<bool>` | Use htmlout for Github Status 'Details' link       |
-| `--github-token=<token>`                | Token used to perform read and write operations    |
-| `--github-update-comment[=<key>]`       | Update the PR comment instead of adding a new one  |
-| `--github-write-comment`                | Write the final report as a PR comment             |
+| Option                                         | Notes                                                           |
+| :--------------------------------------------- | :-------------------------------------------------------------- |
+| `--github-annotations-limit=<int>`             | Max number of GitHub Checks Annotations to attempt              |
+| `--github-api-url=<url>`                       | REST API URL (for GitHub Enterprise)                            |
+| `--github-base-url=<url>`                      | Non-REST API URL (for GitHub Enterprise)                        |
+| `--github-comment-key=<key>`                   | Key for matching prior comments in `update` or `hide` mode      |
+| `--github-comment-mode=<append\|update\|hide>` | How to handle prior PR comments (`append`, `update`, or `hide`) |
+| `--github-repo=<repo>`                         | `username/repository` identifier                                |
+| `--github-status-use-htmlreport=<bool>`        | Use htmlout for Github Status 'Details' link                    |
+| `--github-token=<token>`                       | Token used to perform read and write operations                 |
+| `--github-write-comment`                       | Write the final report as a PR comment                          |
 
-## Updating The PR Comment
+## Managing PR Comments
 
-`--github-write-comment` adds a new comment with every run. `--github-update-comment` implies it, and instead
-updates the comment the same GitHub user previously wrote with the same key (default: `default`). The key may only
-contain `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. Use a different key per job when one build writes several reports,
-e.g., one per OS.
+`--github-write-comment` appends a new PR comment on every run (`--github-comment-mode=append`). To avoid comment
+spam across rebuilds, `--github-comment-mode` supports two additional modes (both imply `--github-write-comment`):
+
+1. `update`: edits the oldest visible comment previously written by the same GitHub user with the same key.
+1. `hide`: posts a new comment and hides (minimizes as outdated via GraphQL) prior visible comments written by the
+   same GitHub user with the same key.
+
+Use `--github-comment-key=<key>` (default: `default`; allowed characters: `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`) to
+assign a separate key per job when one build posts multiple reports, e.g., one per OS.
+
+In `update` and `hide` modes:
 
 1. The report carries a hidden `<!-- yetus-report:<key> -->` marker and a `Tested commit` row.
 1. The token's user comes from `GET /user`. Under GitHub Actions, where that call is denied, `github-actions[bot]`
    is assumed.
-1. Hidden (minimized) comments are not updated.
-1. If the PR head moved past the tested commit, the comment is skipped so a slow build cannot replace the report of
-   a newer one. Statuses are still written.
-1. If looking up or updating the comment fails, a new comment is written.
+1. Already-hidden (minimized) comments are ignored.
+1. If the PR head moved past the tested commit, the comment is skipped so a slow build cannot replace or hide the
+   report of a newer one. Statuses are still written.
+1. If looking up, updating, or hiding prior comments fails, a new comment is still posted.
 
 ## HTML Details LInk
 
