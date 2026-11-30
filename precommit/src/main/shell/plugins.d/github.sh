@@ -39,6 +39,8 @@ GITHUB_USE_EMOJI_VOTE=false
 GITHUB_STATUS_RECOVERY_COUNTER=1
 GITHUB_STATUS_RECOVER_TOOL=false
 GITHUB_WRITE_COMMENT=false
+GITHUB_COMMENT_MODE="append"
+GITHUB_COMMENT_KEY="default"
 GITHUB_ANNOTATION_LIMIT=50
 GITHUB_STATUS_USE_HTMLREPORT=${GITHUB_STATUS_USE_HTMLREPORT:-true}
 declare -a GITHUB_AUTH
@@ -54,6 +56,8 @@ function github_usage
   yetus_add_option "--github-repo=<repo>" "github repo to use (default:'${GITHUB_REPO}')"
   yetus_add_option "--github-token=<token>" "The token to use to read/write to github"
   yetus_add_option "--github-write-comment" "Write final report as github comment (default: '${GITHUB_WRITE_COMMENT}')"
+  yetus_add_option "--github-comment-mode=<append|update|hide>" "How to handle prior PR comments: append, update in place, or hide prior ones (default: '${GITHUB_COMMENT_MODE}')"
+  yetus_add_option "--github-comment-key=<key>" "Key used to match prior PR comments in update or hide mode (default: '${GITHUB_COMMENT_KEY}')"
   yetus_add_option "--github-use-emoji-vote" "Whether to use emoji to represent the vote result on github [default: ${GITHUB_USE_EMOJI_VOTE}]"
   yetus_add_option "--github-status-use-htmlreport=<bool>" "Use htmlout for Github Status 'Details' link [default: ${GITHUB_STATUS_USE_HTMLREPORT}]"
 }
@@ -87,6 +91,29 @@ function github_parse_args
       --github-write-comment)
         delete_parameter "${i}"
         GITHUB_WRITE_COMMENT=true
+      ;;
+      --github-comment-mode=*)
+        delete_parameter "${i}"
+        GITHUB_WRITE_COMMENT=true
+        case "${i#*=}" in
+          append|update|hide)
+            GITHUB_COMMENT_MODE=${i#*=}
+          ;;
+          *)
+            yetus_error "WARNING: Unknown --github-comment-mode '${i#*=}'. Using 'append'."
+            GITHUB_COMMENT_MODE=append
+          ;;
+        esac
+      ;;
+      --github-comment-key=*)
+        delete_parameter "${i}"
+        # the key goes into the JSON body unescaped
+        if [[ "${i#*=}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          GITHUB_COMMENT_KEY=${i#*=}
+        else
+          yetus_error "WARNING: --github-comment-key must match [A-Za-z0-9._-]+. Ignoring key and falling back to 'append' mode."
+          GITHUB_COMMENT_KEY=""
+        fi
       ;;
       --github-use-emoji-vote)
         delete_parameter "${i}"
@@ -874,6 +901,224 @@ EOF
   rm "${tempfile}"
 }
 
+## @description  Return 0 when comment update or hide mode is active with a valid key
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+function github_comment_mode_active
+{
+  [[ "${GITHUB_COMMENT_MODE}" == "update" || "${GITHUB_COMMENT_MODE}" == "hide" ]] \
+    && [[ "${GITHUB_COMMENT_KEY}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+## @description  Print the PR head sha from a pull request JSON file
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        filename
+function github_pull_head_sha
+{
+  # shellcheck disable=SC2016
+  "${AWK}" -F\" '
+    /^  "head": \{/            { in_head = 1 }
+    in_head && /^    "sha": "/ { print $4; exit }
+    /^  \}/                    { in_head = 0 }
+  ' "${1}" 2>/dev/null
+}
+
+## @description  Check if the PR head moved past the tested commit, so that
+## @description  a slow build of an older commit does not replace or hide
+## @description  the report of a newer one
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @return       0 if the PR has a newer head
+function github_report_superseded
+{
+  declare latest="${PATCH_DIR}/github-pull-latest.json"
+  declare tested
+  declare current
+
+  if [[ "${OFFLINE}" == true || "${#GITHUB_AUTH[@]}" -lt 1 || -z "${GITHUB_REPO}" ]]; then
+    return 1
+  fi
+
+  tested=$(github_pull_head_sha "${PATCH_DIR}/github-pull.json")
+  if [[ -z "${tested}" ]]; then
+    return 1
+  fi
+
+  if ! "${CURL}" --silent --fail \
+       -H "Accept: application/vnd.github.v3+json" \
+       "${GITHUB_AUTH[@]}" \
+       --output "${latest}" \
+       --location \
+       "${GITHUB_API_URL}/repos/${GITHUB_REPO}/pulls/${GITHUB_ISSUE}" \
+       2>/dev/null; then
+    return 1
+  fi
+
+  current=$(github_pull_head_sha "${latest}")
+  [[ -n "${current}" && "${current}" != "${tested}" ]]
+}
+
+## @description  Print the login of the user that owns the token
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @return       1 if unknown
+function github_comment_login
+{
+  declare login
+
+  # shellcheck disable=SC2016
+  login=$("${CURL}" --silent --fail \
+       -H "Accept: application/vnd.github.v3+json" \
+       "${GITHUB_AUTH[@]}" \
+       --location \
+       "${GITHUB_API_URL}/user" 2>/dev/null \
+    | "${AWK}" -F\" '/^  "login": "/ {print $4; exit}')
+
+  # the GitHub Actions token cannot read /user
+  if [[ -z "${login}" && "${ROBOTTYPE}" == 'githubactions' ]]; then
+    yetus_error "WARNING: Cannot query /user; assuming comment author 'github-actions[bot]'."
+    login='github-actions[bot]'
+  fi
+
+  if [[ -z "${login}" ]]; then
+    return 1
+  fi
+  echo "${login}"
+}
+
+## @description  Print "<id> <node_id>" of visible PR comments written by
+## @description  the token's user that contain the marker.
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        marker
+## @return       0 if at least one comment was found
+function github_find_comments
+{
+  declare marker=$1
+  declare pagefile="${PATCH_DIR}/github-comments.json"
+  declare login
+  declare matches
+  declare found=false
+  declare -i page=1
+
+  if ! login=$(github_comment_login); then
+    yetus_error "WARNING: Cannot determine the GitHub user of the token."
+    return 1
+  fi
+
+  while [[ ${page} -le 100 ]]; do
+    if ! "${CURL}" --silent --fail \
+         -H "Accept: application/vnd.github.v3.raw+json" \
+         "${GITHUB_AUTH[@]}" \
+         --output "${pagefile}" \
+         --location \
+         "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/${GITHUB_ISSUE}/comments?per_page=100&page=${page}" \
+         2>/dev/null; then
+      yetus_error "WARNING: Cannot list GitHub PR comments (page ${page})."
+      [[ "${found}" == true ]] && return 0
+      return 1
+    fi
+
+    # GitHub prints one field per line and keeps each body on a single
+    # line, so text in a body cannot fake these anchored lines.
+    # shellcheck disable=SC2016
+    matches=$(MARKER="${marker}" LOGIN="${login}" "${AWK}" -F\" '
+      /^    "id": /        { id = $3; gsub(/[^0-9]/, "", id) }
+      /^    "node_id": "/  { nid = $4 }
+      /^      "login": "/  { who = $4 }
+      /^    "body": "/     { hit = index($0, ENVIRON["MARKER"]) > 0 }
+      /^    "minimized": / { hidden = ($0 !~ /: null,?$/) }
+      /^  }/ {
+        if (hit && !hidden && who == ENVIRON["LOGIN"] && id != "") {
+          print id, nid
+        }
+        id = ""; nid = ""; who = ""; hit = 0; hidden = 0
+      }' "${pagefile}")
+
+    if [[ -n "${matches}" ]]; then
+      printf '%s\n' "${matches}"
+      found=true
+    fi
+
+    # a short page is the last one
+    if [[ $("${GREP}" -c '^  }' "${pagefile}") -lt 100 ]]; then
+      break
+    fi
+    ((page=page+1))
+  done
+
+  [[ "${found}" == true ]]
+}
+
+## @description  Hide a GitHub PR comment as outdated via GraphQL
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        node_id
+## @return       0 on success
+function github_minimize_comment
+{
+  declare nodeid=$1
+  declare graphql_url="${GITHUB_API_URL%/}"
+  declare respfile="${PATCH_DIR}/github-comment-minimize-response.json"
+  declare query
+
+  if [[ ! "${nodeid}" =~ ^[A-Za-z0-9_+=/:-]+$ ]]; then
+    return 1
+  fi
+
+  rm -f "${respfile}"
+  graphql_url="${graphql_url%/v3}/graphql"
+  query="{\"query\":\"mutation { minimizeComment(input: {subjectId: \\\"${nodeid}\\\", classifier: OUTDATED}) { minimizedComment { isMinimized } } }\"}"
+
+  if ! "${CURL}" --silent --fail -X POST \
+       -H "Accept: application/vnd.github+json" \
+       -H "Content-Type: application/json" \
+       "${GITHUB_AUTH[@]}" \
+       -d "${query}" \
+       --output "${respfile}" \
+       --location \
+       "${graphql_url}" \
+       >/dev/null 2>&1; then
+    return 1
+  fi
+
+  "${GREP}" -q '"isMinimized":[[:space:]]*true' "${respfile}"
+}
+
+## @description  Encode a comment file as a GitHub JSON payload, optionally
+## @description  appending a hidden HTML marker
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        commentfile
+## @param        restfile
+## @param        marker (optional)
+function github_format_comment_json
+{
+  declare -r commentfile=$1
+  declare -r restfile=$2
+  declare -r marker=$3
+
+  {
+    printf "{\"body\":\""
+    "${SED}" -e 's,\\,\\\\,g' \
+        -e 's,\",\\\",g' \
+        -e 's,$,\\r\\n,g' "${commentfile}" \
+    | tr -d '\n'
+    if [[ -n "${marker}" ]]; then
+      printf '<!-- %s>' "${marker}"
+    fi
+    echo "\"}"
+  } > "${restfile}"
+}
+
 ## @description Write the contents of a file to github
 ## @param     filename
 ## @stability stable
@@ -894,14 +1139,7 @@ function github_write_comment
     return 0
   fi
 
-  {
-    printf "{\"body\":\""
-    "${SED}" -e 's,\\,\\\\,g' \
-        -e 's,\",\\\",g' \
-        -e 's,$,\\r\\n,g' "${commentfile}" \
-    | tr -d '\n'
-    echo "\"}"
-  } > "${restfile}"
+  github_format_comment_json "${commentfile}" "${restfile}" ""
 
   if [[ "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
     yetus_error "ERROR: No GitHub credentials defined."
@@ -923,6 +1161,104 @@ function github_write_comment
   return ${retval}
 }
 
+## @description  Write a final report comment to GitHub honoring
+## @description  --github-comment-mode (append, update, or hide)
+## @audience     private
+## @stability    evolving
+## @replaceable  no
+## @param        filename
+function github_write_report_comment
+{
+  declare -r commentfile=${1}
+  declare retval=0
+  declare restfile="${PATCH_DIR}/ghcomment.$$"
+  declare marker
+  declare commentid
+  declare nodeid
+  declare -i i
+  declare -a match_ids=()
+  declare -a match_nodeids=()
+
+  if ! github_comment_mode_active; then
+    github_write_comment "${commentfile}"
+    return $?
+  fi
+
+  if [[ "${OFFLINE}" == true ]]; then
+    yetus_error "WARNING: Running offline, GitHub comment skipped."
+    return 0
+  fi
+
+  if [[ -z "${GITHUB_REPO}" ]]; then
+    yetus_error "ERROR: --github-repo is not defined."
+    return 0
+  fi
+
+  marker="yetus-report:${GITHUB_COMMENT_KEY} --"
+  github_format_comment_json "${commentfile}" "${restfile}" "${marker}"
+
+  if [[ "${#GITHUB_AUTH[@]}" -lt 1 ]]; then
+    yetus_error "ERROR: No GitHub credentials defined."
+    return 0
+  fi
+
+  while IFS=' ' read -r commentid nodeid; do
+    if [[ -n "${commentid}" ]]; then
+      match_ids+=("${commentid}")
+      match_nodeids+=("${nodeid}")
+    fi
+  done < <(github_find_comments "${marker}")
+
+  if [[ "${GITHUB_COMMENT_MODE}" == "update" && ${#match_ids[@]} -gt 0 ]]; then
+    commentid="${match_ids[0]}"
+    if "${CURL}" --silent --fail -X PATCH \
+         -H "Accept: application/vnd.github.v3.full+json" \
+         -H "Content-Type: application/json" \
+         "${GITHUB_AUTH[@]}" \
+         -d @"${restfile}" \
+         --output "${PATCH_DIR}/github-comment-write-response.json" \
+         --location \
+         "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/comments/${commentid}" \
+         >/dev/null; then
+      # minimize any duplicate visible comments left by a prior failed write
+      i=1
+      while [[ ${i} -lt ${#match_nodeids[@]} ]]; do
+        if [[ -n "${match_nodeids[i]}" ]] \
+          && ! github_minimize_comment "${match_nodeids[i]}"; then
+          yetus_error "WARNING: Cannot hide duplicate GitHub comment ${match_nodeids[i]}."
+        fi
+        ((i=i+1))
+      done
+      rm "${restfile}"
+      return 0
+    fi
+    yetus_error "WARNING: Cannot update GitHub comment ${commentid}. Writing a new one."
+  fi
+
+  "${CURL}" --silent --fail -X POST \
+       -H "Accept: application/vnd.github.v3.full+json" \
+       -H "Content-Type: application/json" \
+       "${GITHUB_AUTH[@]}" \
+       -d @"${restfile}" \
+       --output "${PATCH_DIR}/github-comment-write-response.json" \
+       --location \
+         "${GITHUB_API_URL}/repos/${GITHUB_REPO}/issues/${GITHUB_ISSUE}/comments" \
+        >/dev/null
+
+  retval=$?
+  rm "${restfile}"
+
+  if [[ ${retval} -eq 0 && "${GITHUB_COMMENT_MODE}" == "hide" && ${#match_nodeids[@]} -gt 0 ]]; then
+    for nodeid in "${match_nodeids[@]}"; do
+      if [[ -n "${nodeid}" ]] && ! github_minimize_comment "${nodeid}"; then
+        yetus_error "WARNING: Cannot hide prior GitHub comment ${nodeid}."
+      fi
+    done
+  fi
+
+  return ${retval}
+}
+
 ## @description  Print out the finished details to the Github PR
 ## @audience     private
 ## @stability    evolving
@@ -941,6 +1277,7 @@ function github_finalreport_as_comment
   declare calctime
   declare vote
   declare emoji
+  declare sha
 
   rm "${commentfile}" 2>/dev/null
 
@@ -952,6 +1289,11 @@ function github_finalreport_as_comment
   url=$(get_artifact_url)
 
   big_console_header "Adding comment to Github"
+
+  if github_comment_mode_active && github_report_superseded; then
+    yetus_error "WARNING: The PR has a newer commit than the one tested. Skipping GitHub comment."
+    return 0
+  fi
 
   if [[ ${result} == 0 ]]; then
     echo ":confetti_ball: **+1 overall**" >> "${commentfile}"
@@ -1060,9 +1402,17 @@ function github_finalreport_as_comment
     printf '%s\n' "${comment}" >> "${commentfile}"
     ((i=i+1))
   done
+
+  if github_comment_mode_active; then
+    sha=$(github_pull_head_sha "${PATCH_DIR}/github-pull.json")
+    if [[ -n "${sha}" ]]; then
+      printf '| Tested commit | %s |\n' "${sha}" >> "${commentfile}"
+    fi
+  fi
+
   printf '\n\nThis message was automatically generated.\n\n' >> "${commentfile}"
 
-  github_write_comment "${commentfile}"
+  github_write_report_comment "${commentfile}"
 }
 
 ## @description  Write a github status
