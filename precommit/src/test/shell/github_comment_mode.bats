@@ -407,7 +407,7 @@ outcome() {
     "repo": {
       "name": "yetus"
     },
-    "sha": "deadbeef1234"
+    "sha": "abc1111"
   },
   "base": {
     "sha": "base0000"
@@ -416,7 +416,7 @@ outcome() {
 EOF
   run github_pull_head_sha "${TMP}/pr.json"
   [ "${status}" -eq 0 ]
-  [ "${output}" = "deadbeef1234" ]
+  [ "${output}" = "abc1111" ]
 }
 
 @test "github_finalreport_as_comment (skips superseded build in update and hide modes)" {
