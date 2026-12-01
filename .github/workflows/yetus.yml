@@ -53,7 +53,7 @@ jobs:
           --html-report-file="${GITHUB_WORKSPACE}/out/report.html"
           --junit-report-xml="${GITHUB_WORKSPACE}/out/junit-report.xml"
           --patch-dir="${GITHUB_WORKSPACE}/out"
-          --plugins=all
+          --plugins=all,-jira
           --proclimit=2000
           --project=yetus
           --spotbugs-home=/opt/spotbugs
